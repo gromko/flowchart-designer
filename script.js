@@ -1324,34 +1324,55 @@ addConnection(fromBlock, fromPort, toBlock, toPort) {
 		const A = { x: fp.x + fdx * STUB, y: fp.y + fdy * STUB };
 		const B = { x: tp.x + tdx * STUB, y: tp.y + tdy * STUB };
 
-		// Формуємо "зону заборони" (прямокутники блоків + відступ MARGIN)
+		// Формуємо "зону заборони".
+		//  • rects     — ЧУЖІ блоки, з відступом MARGIN (тримаємо дистанцію).
+		//  • selfRects  — блоки-кінці (from/to), за ФАКТИЧНИМИ межами.
+		// Раніше блоки-кінці повністю виключалися з перевірки — через це лінія
+		// могла пройти ПРЯМО КРІЗЬ тіло вихідного або вхідного блока (коли такий
+		// маршрут виявлявся найкоротшим). Тепер їхнє тіло теж є перешкодою; ми лише
+		// дозволяємо першому/останньому відрізку торкатися власного порту (див. pathOk).
 		const rects = [];
+		const selfRects = [];
 		for (const b of this.blocks.values()) {
-			if (excludeIds.has(b.id)) continue; // Ігноруємо вихідний та вхідний блоки
-			rects.push({ 
-				x1: b.x - MARGIN, 
-				y1: b.y - MARGIN,
-				x2: b.x + b.w + MARGIN, 
-				y2: b.y + b.h + MARGIN 
-			});
+			if (excludeIds.has(b.id)) {
+				selfRects.push({ x1: b.x, y1: b.y, x2: b.x + b.w, y2: b.y + b.h });
+			} else {
+				rects.push({
+					x1: b.x - MARGIN,
+					y1: b.y - MARGIN,
+					x2: b.x + b.w + MARGIN,
+					y2: b.y + b.h + MARGIN
+				});
+			}
 		}
 
-		// Перевіряє, чи відрізок (ax,ay)→(bx,by) перетинає будь-який блок
-		const segOk = (ax, ay, bx, by) => {
+		// Перевіряє, чи відрізок (ax,ay)→(bx,by) перетинає будь-який блок.
+		// allowSelf=true → дозволяємо торкатися тіла блока-кінця (для відрізків
+		// біля портів, що неминуче виходять із краю блока).
+		const segOk = (ax, ay, bx, by, allowSelf) => {
 			if (ax === bx && ay === by) return true;
 			const x1 = Math.min(ax, bx), x2 = Math.max(ax, bx);
 			const y1 = Math.min(ay, by), y2 = Math.max(ay, by);
-			// Перевірка перетину прямокутників з додатковим внутрішнім відступом 20px
-			return !rects.some(r => 
-				x1 < r.x2 - 10 && x2 > r.x1 + 10 && 
+			// Чужі блоки: перетин з внутрішнім відступом 10px.
+			if (rects.some(r =>
+				x1 < r.x2 - 10 && x2 > r.x1 + 10 &&
 				y1 < r.y2 - 10 && y2 > r.y1 + 10
+			)) return false;
+			if (allowSelf) return true;
+			// Тіла блоків-кінців: суворо (майже без відступу), щоб лінія не різала їх.
+			return !selfRects.some(r =>
+				x1 < r.x2 - 1 && x2 > r.x1 + 1 &&
+				y1 < r.y2 - 1 && y2 > r.y1 + 1
 			);
 		};
 
-		// Перевіряє весь шлях по послідовності точок
+		// Перевіряє весь шлях по послідовності точок.
+		// Перший відрізок (вихід з порту) і останній (вхід у порт) можуть торкатися
+		// тіла власного блока-кінця — решта відрізків не сміють.
 		const pathOk = pts => {
 			for (let i = 0; i < pts.length - 1; i++) {
-				if (!segOk(pts[i].x, pts[i].y, pts[i+1].x, pts[i+1].y)) 
+				const allowSelf = (i === 0 || i === pts.length - 2);
+				if (!segOk(pts[i].x, pts[i].y, pts[i+1].x, pts[i+1].y, allowSelf))
 					return false;
 			}
 			return true;
@@ -1426,9 +1447,22 @@ addConnection(fromBlock, fromPort, toBlock, toPort) {
 		}
 	}
 
-	// === ⚫ СТРАТЕГІЯ 5: Fallback з максимальним відведенням ===
-	// Якщо жоден з попередніх шляхів не пройшов валідацію, примусово будуємо широкий обхід
-	if (cands.length == 0) {
+	// === ⚫ СТРАТЕГІЯ 5: Пошук на сітці (гарантований обхід перешкод) ===
+	// Якщо жодна з евристик не дала валідного шляху — будуємо ортогональну сітку
+	// з країв усіх перешкод і шукаємо найкоротший шлях A→B, що обходить КОЖНЕ тіло
+	// блока. Саме це гарантує, що лінія не пройде крізь блок навіть у щільних схемах.
+	if (cands.length === 0) {
+		const grid = this._routeOnGrid(A, B, rects, selfRects);
+		if (grid && grid.length >= 2) {
+			const full = [fp, ...grid, tp];
+			const ded = full.filter((p, i) => i === 0 || !(p.x === full[i-1].x && p.y === full[i-1].y));
+			if (ded.length >= 2) cands.push(ded);
+		}
+	}
+
+	// === ⚫ СТРАТЕГІЯ 6: Останній засіб — примусове широке відведення ===
+	// Сітка не знайшла шляху (напр. порт замуровано перешкодою). Будуємо широкий обхід.
+	if (cands.length === 0) {
 		const offset = 150; // Збільшуємо відступ
 		if (fpDir === 'down' || fpDir === 'up') {
 			const side = A.x < midX ? -offset : offset;
@@ -1458,7 +1492,104 @@ addConnection(fromBlock, fromPort, toBlock, toPort) {
 	cands.sort((a, b) => pathLen(a) - pathLen(b));
 
 	// Повертаємо найкращий кандидат або прямий шлях як останній засіб
-	return cands[0] || [fp, A, B, tp];  
+	return cands[0] || [fp, A, B, tp];
+	}
+
+	// ─────────────────────────────────────────────────────────────────────────────
+	// Метод: _routeOnGrid
+	// Призначення: Гарантований ортогональний обхід усіх блоків. Будує розріджену
+	//              "сітку Ганана" (Hanan grid) з вертикальних/горизонтальних ліній,
+	//              проведених по краях кожної перешкоди (+невеликий відступ), і шукає
+	//              на ній найкоротший шлях від якоря A до якоря B алгоритмом Дейкстри,
+	//              забороняючи ребрам перетинати тіло будь-якого блока.
+	// Параметри:
+	//   A, B            - якірні точки (на відстані STUB від портів)
+	//   rects           - прямокутники чужих блоків (вже з відступом MARGIN)
+	//   selfRects       - прямокутники блоків-кінців (фактичні межі)
+	// Повертає: масив точок [A, ..., B] або null, якщо шляху немає.
+	// ─────────────────────────────────────────────────────────────────────────────
+	_routeOnGrid(A, B, rects, selfRects) {
+		const allRects = rects.concat(selfRects);
+		const PAD = 12; // відступ ліній сітки від краю перешкоди
+
+		// Координати-кандидати: краї кожної перешкоди + самі якорі.
+		const xs = new Set([A.x, B.x]);
+		const ys = new Set([A.y, B.y]);
+		for (const r of allRects) {
+			xs.add(r.x1 - PAD); xs.add(r.x2 + PAD);
+			ys.add(r.y1 - PAD); ys.add(r.y2 + PAD);
+		}
+		const xa = [...xs].sort((a, b) => a - b);
+		const ya = [...ys].sort((a, b) => a - b);
+		const W = xa.length, H = ya.length;
+		const xi = new Map(xa.map((v, i) => [v, i]));
+		const yi = new Map(ya.map((v, i) => [v, i]));
+
+		// Чи вільний відрізок між сусідніми вузлами від тіл усіх перешкод.
+		const edgeOk = (X1, Y1, X2, Y2) => {
+			const ax = Math.min(X1, X2), bx = Math.max(X1, X2);
+			const ay = Math.min(Y1, Y2), by = Math.max(Y1, Y2);
+			for (const r of allRects)
+				if (ax < r.x2 - 1 && bx > r.x1 + 1 && ay < r.y2 - 1 && by > r.y1 + 1) return false;
+			return true;
+		};
+
+		const N = W * H;
+		const idx = (ix, iy) => iy * W + ix;
+		const sIx = xi.get(A.x), sIy = yi.get(A.y);
+		const gIx = xi.get(B.x), gIy = yi.get(B.y);
+		if (sIx == null || gIx == null) return null;
+		const start = idx(sIx, sIy), goal = idx(gIx, gIy);
+
+		// Дейкстра з вартістю = манхеттенська довжина ребра + невеликий штраф за поворот.
+		const dist = new Array(N).fill(Infinity);
+		const prev = new Array(N).fill(-1);
+		dist[start] = 0;
+		// Невелика купа на масиві (сітка мала: ~ (2·кількість блоків)² вузлів).
+		const pq = [[0, sIx, sIy]];
+		while (pq.length) {
+			let bi = 0;
+			for (let i = 1; i < pq.length; i++) if (pq[i][0] < pq[bi][0]) bi = i;
+			const [d, ix, iy] = pq.splice(bi, 1)[0];
+			const id = idx(ix, iy);
+			if (d > dist[id]) continue;
+			if (id === goal) break;
+			const neigh = [[ix + 1, iy], [ix - 1, iy], [ix, iy + 1], [ix, iy - 1]];
+			for (const [nx, ny] of neigh) {
+				if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+				const X1 = xa[ix], Y1 = ya[iy], X2 = xa[nx], Y2 = ya[ny];
+				if (!edgeOk(X1, Y1, X2, Y2)) continue;
+				// штраф за поворот: якщо змінюємо вісь руху відносно попереднього ребра
+				let turn = 0;
+				const pid = prev[id];
+				if (pid !== -1) {
+					const piy = Math.floor(pid / W), pix = pid - piy * W;
+					const prevHoriz = ya[piy] === Y1;       // попереднє ребро горизонтальне
+					const curHoriz  = Y1 === Y2;             // поточне ребро горизонтальне
+					if (prevHoriz !== curHoriz) turn = 8;
+				}
+				const nd = d + Math.abs(X2 - X1) + Math.abs(Y2 - Y1) + turn;
+				const nid = idx(nx, ny);
+				if (nd < dist[nid]) { dist[nid] = nd; prev[nid] = id; pq.push([nd, nx, ny]); }
+			}
+		}
+		if (dist[goal] === Infinity) return null;
+
+		// Відновлюємо шлях і прибираємо колінеарні проміжні точки.
+		const raw = [];
+		for (let cur = goal; cur !== -1; cur = prev[cur]) {
+			const iy = Math.floor(cur / W), ix = cur - iy * W;
+			raw.push({ x: xa[ix], y: ya[iy] });
+		}
+		raw.reverse();
+		const out = [raw[0]];
+		for (let i = 1; i < raw.length - 1; i++) {
+			const p = out[out.length - 1], c = raw[i], n = raw[i + 1];
+			const collinear = (p.x === c.x && c.x === n.x) || (p.y === c.y && c.y === n.y);
+			if (!collinear) out.push(c);
+		}
+		if (raw.length > 1) out.push(raw[raw.length - 1]);
+		return out;
 	}
 
 	// ─────────────────────────────────────────────────────────────────────────────
